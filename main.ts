@@ -1,262 +1,242 @@
-// Slow-trend BTC race bot (btc-race-24h-20261201-1800, dev +$34.86 on the sweep).
+// CBBTC 24-hour race bot.
 //
-// Design (every parameter refit on this race's frozen 1440-bar dev window;
-// the sweep lives outside the repo, the numbers are in GRADE.md):
-//   - Trend core: EMA(90) over EMA(200), full equity, exit on the cross back
-//     down, a 200 bps trailing stop from the position peak, or a 200 bps hard
-//     stop under the entry. On dev it buys once near the early low and sells
-//     once near the top: 2 trades, max drawdown 1.1%.
-//   - Dip sleeve: $25 lots buying a 12+ bps dip under EMA(6) (5 bps more per
-//     lot already open), at most 4 lots, +50 bps take-profit, -80 bps stop,
-//     90-bar hold cap, gated off while the slow spread EMA(24)-EMA(96) is
-//     under -200 bps. It keeps the bot trading (and in the guardrails) on
-//     flat or drifting windows, where the slow core may sit out.
-//   - Fallback: if nothing has ever filled by bar 1319, one $50 buy, managed
-//     like a dip lot, so the entry always clears the 1-trade guardrail.
-//   - Tail guard: no new buys in the last 120 bars; exits keep running.
-//     No orders on the last bar.
+// Shape: a slow EMA(90/200) trend core that buys the full equity on a
+// cross-up and exits on a cross-down (with 200 bps trailing and hard stops
+// as disaster cover), a small gated dip sleeve that buys $25 lots under
+// EMA(6) and sells them at +50 bps, and one $50 fallback buy at bar 1319
+// in case nothing ever traded. No new buys from bar 1320 on; exits keep
+// running; the last bar sends nothing.
 //
-// Everything is a pure function of the bars: no clock, no environment, no
-// randomness. EMAs run in float64 with the same operation order as the
-// simulator the design was swept in, and every quantity / take-profit /
-// stop comparison is integer math on the raw prices, so the official grade
-// reproduces the simulated score.
+// Everything is fill-driven: tracked quantities only ever move when a fill
+// arrives in a batch. Decide time never invents or zeroes a quantity, so a
+// position can never go phantom-negative and re-buy while flat.
+//
+// Protocol agent-fun/bars-replay/v1. Deterministic: no clock, no
+// environment, no randomness. One batch per 1-minute CBBTC bar, 1440 bars.
 
-import { runBars, type BarsState, type Batch, type BuyInput, type Fill, type SellInput } from './vendor/makefun-bars.ts';
+import { runBars } from "./vendor/makefun-bars.ts";
+import type { BarsState, Batch, OrderInput } from "./vendor/makefun-bars.ts";
 
-const SYMBOL = 'CBBTC';
-const TOTAL_BARS = 1440;
-const TAIL_GUARD_BARS = 120;
-const MAX_SLIPPAGE_BPS = 150;
-const MIN_NOTIONAL = 1_000_000n; // 1 USDC, in quote units (1e-6 USDC)
+const SYMBOL = "CBBTC";
+const SLIPPAGE_BPS = 150;
+const MIN_NOTIONAL = 1_000_000n;
 
-// --- trend core ---
+// EMA spans tracked from the float closes (close USD = raw / 1e5).
+const EMA_SPANS = [6, 12, 24, 48, 90, 96, 200];
+
+// Trend core: EMA(90) vs EMA(200), cross at 0 bps, full equity in.
 const TREND_FAST = 90;
 const TREND_SLOW = 200;
-const TREND_THR_BPS = 0;
-const TREND_TRAIL_BPS = 200n;
-const TREND_STOP_BPS = 200n;
+const TREND_THRESHOLD_BPS = 0;
+const TRAIL_BPS = 200;
+const STOP_BPS = 200;
 const TREND_HOLD_BARS = 1440;
-const TREND_MIN_BUY_USDC = 25;
 
-// --- dip sleeve ---
+// Dip sleeve: $25 lots, 12 bps under EMA(6) plus 5 bps per open lot.
 const DIP_SPAN = 6;
-const DIP_THR_BPS = 12;
+const DIP_THRESHOLD_BPS = 12;
 const DIP_STEP_BPS = 5;
 const DIP_MAX_LOTS = 4;
-const DIP_LOT_QUOTE_UNITS = 25_000_000n; // $25
-const DIP_TP_BPS = 50n;
-const DIP_STOP_BPS = 80n;
+const DIP_LOT_QUOTE = 25_000_000n;
+const DIP_TP_BPS = 50;
+const DIP_STOP_BPS = 80;
 const DIP_HOLD_BARS = 90;
-const DIP_SLOW_FAST = 24;
-const DIP_SLOW_SLOW = 96;
-const DIP_GATE_BPS = -200;
+const GATE_FAST = 24;
+const GATE_SLOW = 96;
+const GATE_MIN_BPS = -200;
 
-// --- zero-trade fallback ---
-const FALLBACK_BAR = TOTAL_BARS - TAIL_GUARD_BARS - 1; // 1319
-const FALLBACK_QUOTE_UNITS = 50_000_000n; // $50
+// Fallback and tail guard.
+const FALLBACK_BAR = 1319;
+const FALLBACK_QUOTE = 50_000_000n;
+const TAIL_START_BAR = 1320;
+const LAST_BAR = 1439;
+const MIN_TREND_BUY_USD = 25;
 
-const BPS = 10_000n;
-
-interface DipLot {
+interface Lot {
   qty: bigint;
-  ref: bigint; // the close of the bar the buy was decided on (raw price units)
-  bar: number; // the bar the buy filled on
+  ref: bigint;
+  bar: number;
 }
 
-/** One EMA over closes in USD, seeded on its first close. */
-class Ema {
-  readonly alpha: number;
-  value: number | null = null;
-  constructor(span: number) {
-    this.alpha = 2 / (span + 1);
-  }
-  push(closeUsd: number): void {
-    if (this.value === null) this.value = closeUsd;
-    else this.value = this.alpha * closeUsd + (1 - this.alpha) * this.value;
-  }
+interface Pending {
+  tag: "dip" | "trend";
+  side: "buy" | "sell";
+  ref: bigint;
 }
 
-const ema6 = new Ema(DIP_SPAN);
-const ema24 = new Ema(DIP_SLOW_FAST);
-const ema90 = new Ema(TREND_FAST);
-const ema96 = new Ema(DIP_SLOW_SLOW);
-const ema200 = new Ema(TREND_SLOW);
+// Value of qty units at a raw close, in quote units (micro-USDC):
+// qty * price * 1e6 / 10^(qty_scale + price_scale) = qty * price / 1e7.
+function valueAt(qty: bigint, price: bigint): bigint {
+  return (qty * price * 1_000_000n) / 10n ** 13n;
+}
 
-/** Raw closes by bar index, for lot reference prices. */
-const closes: bigint[] = [];
-const dipLots: DipLot[] = [];
+const emas = new Map<number, number>();
+const lots: Lot[] = [];
+const pending = new Map<string, Pending>();
 let trendQty = 0n;
 let trendRef = 0n;
 let trendPeak = 0n;
 let trendBar = 0;
 let everTraded = false;
-let oid = 1;
+let orderNo = 1;
+
+function updateEmas(closeF: number): void {
+  for (const span of EMA_SPANS) {
+    const alpha = 2 / (span + 1);
+    const prev = emas.get(span);
+    emas.set(span, prev === undefined ? closeF : alpha * closeF + (1 - alpha) * prev);
+  }
+}
 
 function nextId(prefix: string): string {
-  return `${prefix}${oid++}`;
+  return `${prefix}${orderNo++}`;
 }
 
-/** (a - b) / b in bps, float64, same operation order as the sweep simulator. */
-function spreadBps(a: number, b: number): number {
-  return ((a - b) / b) * 10000;
+function buyOrder(tag: "dip" | "trend", amount: bigint, ref: bigint): OrderInput {
+  const id = nextId(tag === "dip" ? "d" : "t");
+  pending.set(id, { tag, side: "buy", ref });
+  return { side: "buy", symbol: SYMBOL, notional_quote_units: amount, max_slippage_bps: SLIPPAGE_BPS, client_id: id };
 }
 
-function valueOf(qty: bigint, price: bigint): bigint {
-  // qty at qty_scale 8, price at price_scale 5, quote at scale 6.
-  return (qty * price * 1_000_000n) / 10n ** 13n;
+function sellOrder(tag: "dip" | "trend", qty: bigint): OrderInput {
+  const id = nextId(tag === "dip" ? "ds" : "ts");
+  pending.set(id, { tag, side: "sell", ref: 0n });
+  return { side: "sell", symbol: SYMBOL, qty, max_slippage_bps: SLIPPAGE_BPS, client_id: id };
 }
 
-type DraftOrder = BuyInput | SellInput;
+function totalQty(): bigint {
+  let q = trendQty;
+  for (const lot of lots) q += lot.qty;
+  return q;
+}
 
-/**
- * The simulator's decision-time validation, applied to the orders this reply
- * would send, in emission order: a buy under the minimum, over the cash left
- * or over the 100% weight cap is dropped, as is a sell over the quantity held
- * or under the minimum unless it empties the position. This mirrors the
- * harness's own checks, so the reply carries exactly the orders the sweep
- * simulator validated.
- */
-function validate(orders: DraftOrder[], state: BarsState, close: bigint): DraftOrder[] {
-  const out: DraftOrder[] = [];
-  let buys = 0n;
-  let sold = 0n;
-  const totalQty = trendQty + dipLots.reduce((s, l) => s + l.qty, 0n);
-  const held = valueOf(totalQty, close);
-  const equity = state.equity;
-  const cash = state.cash;
-  for (const o of orders) {
-    if (o.side === 'buy') {
-      const amt = BigInt(o.notional_quote_units);
-      if (amt < MIN_NOTIONAL) continue;
-      if (amt > cash - buys) continue;
-      if (held + buys + amt > equity) continue;
-      buys += amt;
-      out.push(o);
+// Fold this batch's fills into the tracked books. Returns true when at
+// least one order filled (rejected fills change nothing).
+function applyFills(batch: Batch): boolean {
+  let saw = false;
+  for (const fill of batch.fills) {
+    if (fill.status !== "filled") continue;
+    saw = true;
+    const p = pending.get(fill.client_id);
+    if (p === undefined) continue;
+    pending.delete(fill.client_id);
+    const qty = BigInt(fill.qty);
+    if (p.side === "buy") {
+      if (p.tag === "dip") {
+        lots.push({ qty, ref: p.ref, bar: batch.seq });
+      } else {
+        trendQty += qty;
+        trendRef = p.ref;
+        trendPeak = p.ref;
+        trendBar = batch.seq;
+      }
+    } else if (p.tag === "dip") {
+      let rem = qty;
+      while (rem > 0n && lots.length > 0) {
+        const first = lots[0]!;
+        const take = rem < first.qty ? rem : first.qty;
+        first.qty -= take;
+        rem -= take;
+        if (first.qty <= 0n) lots.shift();
+      }
     } else {
-      const amt = BigInt(o.qty);
-      const avail = totalQty - sold;
-      if (amt <= 0n || amt > avail) continue;
-      if (amt !== avail && valueOf(amt, close) < MIN_NOTIONAL) continue;
-      sold += amt;
-      out.push(o);
+      trendQty -= qty;
     }
   }
-  return out;
+  return saw;
 }
 
-function onBatch(state: BarsState, batch: Batch): (BuyInput | SellInput)[] {
+// The simulator's validation, applied to this reply before it goes out:
+// a buy needs the cash and must not push the held value over the equity; a
+// sell needs the quantity on hand (and a partial sell must clear $1).
+function validate(state: BarsState, orders: OrderInput[], close: bigint): OrderInput[] {
+  const kept: OrderInput[] = [];
+  const heldQty = totalQty();
+  const held = valueAt(heldQty, close);
+  const equity = state.cash + held;
+  let buysSum = 0n;
+  let sold = 0n;
+  for (const o of orders) {
+    if (o.side === "buy") {
+      const amt = BigInt(o.notional_quote_units);
+      if (amt < MIN_NOTIONAL) continue;
+      if (amt > state.cash - buysSum) continue;
+      if (held + buysSum + amt > equity) continue;
+      buysSum += amt;
+      kept.push(o);
+    } else {
+      const qty = BigInt(o.qty);
+      const avail = heldQty - sold;
+      if (qty <= 0n || qty > avail) continue;
+      if (qty !== avail && valueAt(qty, close) < MIN_NOTIONAL) continue;
+      sold += qty;
+      kept.push(o);
+    }
+  }
+  return kept;
+}
+
+function decide(state: BarsState, i: number, close: bigint, closeF: number): OrderInput[] {
+  const orders: OrderInput[] = [];
+  const tail = i >= TAIL_START_BAR;
+
+  // --- dip sleeve: exits first, then at most one new lot ---
+  const dipBps = ((emas.get(DIP_SPAN)! - closeF) / closeF) * 1e4;
+  const gateBps = ((emas.get(GATE_FAST)! - emas.get(GATE_SLOW)!) / emas.get(GATE_SLOW)!) * 1e4;
+  const due: Lot[] = [];
+  for (const lot of lots) {
+    if (close >= (lot.ref * BigInt(10000 + DIP_TP_BPS)) / 10000n) {
+      orders.push(sellOrder("dip", lot.qty));
+    } else if (close <= (lot.ref * BigInt(10000 - DIP_STOP_BPS)) / 10000n || i - lot.bar >= DIP_HOLD_BARS) {
+      due.push(lot);
+    }
+  }
+  if (due.length > 0) {
+    let qty = 0n;
+    for (const lot of due) qty += lot.qty;
+    orders.push(sellOrder("dip", qty));
+  }
+  const openLots = lots.filter((l) => l.qty > 0n).length;
+  if (!tail && gateBps > GATE_MIN_BPS && dipBps >= DIP_THRESHOLD_BPS + DIP_STEP_BPS * openLots && openLots < DIP_MAX_LOTS && state.cash >= DIP_LOT_QUOTE) {
+    orders.push(buyOrder("dip", DIP_LOT_QUOTE, close));
+  }
+
+  // --- trend core: one position, full equity ---
+  const up = emas.get(TREND_FAST)! > emas.get(TREND_SLOW)! * (1 + TREND_THRESHOLD_BPS / 1e4);
+  const dn = emas.get(TREND_FAST)! < emas.get(TREND_SLOW)! * (1 - TREND_THRESHOLD_BPS / 1e4);
+  if (trendQty > 0n) {
+    if (close > trendPeak) trendPeak = close;
+    if (dn || close <= (trendPeak * BigInt(10000 - TRAIL_BPS)) / 10000n || close <= (trendRef * BigInt(10000 - STOP_BPS)) / 10000n || i - trendBar >= TREND_HOLD_BARS) {
+      orders.push(sellOrder("trend", trendQty));
+    }
+  } else if (up && !tail) {
+    const equity = state.cash + valueAt(totalQty(), close);
+    const amountUsd = Math.min(Number(state.cash) / 1e6, 1.0 * (Number(equity) / 1e6));
+    if (amountUsd >= MIN_TREND_BUY_USD) {
+      orders.push(buyOrder("trend", BigInt(Math.trunc(amountUsd * 1e6)), close));
+    }
+  }
+
+  // --- fallback: one $50 buy at bar 1319 if nothing ever filled ---
+  if (!tail && i >= FALLBACK_BAR && !everTraded && state.cash >= FALLBACK_QUOTE) {
+    orders.push(buyOrder("dip", FALLBACK_QUOTE, close));
+  }
+
+  return validate(state, orders, close);
+}
+
+async function onBatch(state: BarsState, batch: Batch): Promise<OrderInput[]> {
   const bar = batch.bars.find((b) => b.symbol === SYMBOL);
   if (bar === undefined) return [];
   const i = state.seq - state.warmupBars;
   const close = BigInt(bar.c);
-  const closeUsd = Number(close) / 100000;
-  closes[i] = close;
-  ema6.push(closeUsd);
-  ema24.push(closeUsd);
-  ema90.push(closeUsd);
-  ema96.push(closeUsd);
-  ema200.push(closeUsd);
-
-  // Fills resolved at this bar's open, from orders decided on bar i - 1.
-  // Only filled fills move the books; a rejected order leaves its lot alone.
-  const everBefore = everTraded;
-  let filledHere = false;
-  for (const f of batch.fills as Fill[]) {
-    if (f.status !== 'filled') continue;
-    filledHere = true;
-    const qty = BigInt(f.qty);
-    const id = f.client_id;
-    if (f.side === 'buy') {
-      const ref = closes[i - 1] ?? close;
-      if (id.startsWith('d') || id.startsWith('f')) {
-        dipLots.push({ qty, ref, bar: i });
-      } else if (id.startsWith('t')) {
-        trendQty += qty;
-        trendRef = ref;
-        trendPeak = ref;
-        trendBar = i;
-      }
-    } else {
-      let rem = qty;
-      if (id.startsWith('ds')) {
-        while (rem > 0n && dipLots.length > 0) {
-          const lot = dipLots[0]!;
-          const take = rem < lot.qty ? rem : lot.qty;
-          lot.qty -= take;
-          rem -= take;
-          if (lot.qty <= 0n) dipLots.shift();
-        }
-      } else if (id.startsWith('ts')) {
-        trendQty -= qty;
-        if (trendQty < 0n) trendQty = 0n;
-      }
-    }
-  }
-  if (filledHere) everTraded = true;
-
-  // No orders while warming up, and none on the last bar (they would be rejected).
-  if (state.warmingUp || i >= TOTAL_BARS - 1) return [];
-
-  const tail = i >= TOTAL_BARS - TAIL_GUARD_BARS;
-  const orders: DraftOrder[] = [];
-
-  // --- dip sleeve: exits always run, entries stop in the tail ---
-  let dueTotal = 0n;
-  for (const lot of dipLots) {
-    if (lot.qty <= 0n) continue;
-    if (close >= (lot.ref * (BPS + DIP_TP_BPS)) / BPS) {
-      orders.push({ side: 'sell', symbol: SYMBOL, qty: lot.qty, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: nextId('ds') });
-    } else if (close <= (lot.ref * (BPS - DIP_STOP_BPS)) / BPS || i - lot.bar >= DIP_HOLD_BARS) {
-      dueTotal += lot.qty;
-    }
-  }
-  if (dueTotal > 0n) {
-    orders.push({ side: 'sell', symbol: SYMBOL, qty: dueTotal, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: nextId('ds') });
-  }
-  if (!tail && ema6.value !== null && ema24.value !== null && ema96.value !== null) {
-    const nOpen = dipLots.filter((l) => l.qty > 0n).length;
-    const gated = spreadBps(ema24.value, ema96.value) > DIP_GATE_BPS;
-    const dipBps = spreadBps(ema6.value, closeUsd);
-    if (gated && dipBps >= DIP_THR_BPS + DIP_STEP_BPS * nOpen && nOpen < DIP_MAX_LOTS && state.cash >= DIP_LOT_QUOTE_UNITS) {
-      orders.push({ side: 'buy', symbol: SYMBOL, notional_quote_units: DIP_LOT_QUOTE_UNITS, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: nextId('d') });
-    }
-  }
-
-  // --- trend core ---
-  if (trendQty > 0n) {
-    if (close > trendPeak) trendPeak = close;
-    const crossDown = ema90.value !== null && ema200.value !== null && ema90.value < ema200.value * (1 - TREND_THR_BPS / 10000);
-    if (
-      crossDown ||
-      close <= (trendPeak * (BPS - TREND_TRAIL_BPS)) / BPS ||
-      close <= (trendRef * (BPS - TREND_STOP_BPS)) / BPS ||
-      i - trendBar >= TREND_HOLD_BARS
-    ) {
-      orders.push({ side: 'sell', symbol: SYMBOL, qty: trendQty, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: nextId('ts') });
-    }
-  } else if (!tail && ema90.value !== null && ema200.value !== null) {
-    const crossUp = ema90.value > ema200.value * (1 + TREND_THR_BPS / 10000);
-    if (crossUp) {
-      // Same float path as the sweep simulator: min(cash, equity) in USD,
-      // truncated back to quote units.
-      const amtUsd = Math.min(Number(state.cash) / 1e6, Number(state.equity) / 1e6);
-      if (amtUsd >= TREND_MIN_BUY_USDC) {
-        const notional = BigInt(Math.trunc(amtUsd * 1e6));
-        orders.push({ side: 'buy', symbol: SYMBOL, notional_quote_units: notional, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: nextId('t') });
-      }
-    }
-  }
-
-  // --- zero-trade fallback: one small buy at the last pre-tail bar ---
-  // (uses the ever-traded flag as it stood before this batch's fills, exactly
-  // like the sweep simulator, so a first fill landing on this very bar does
-  // not suppress it; the buy is tracked as a dip lot, so dip exits manage it)
-  if (!tail && i >= FALLBACK_BAR && !everBefore && state.cash >= FALLBACK_QUOTE_UNITS) {
-    orders.push({ side: 'buy', symbol: SYMBOL, notional_quote_units: FALLBACK_QUOTE_UNITS, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: nextId('f') });
-  }
-
-  return validate(orders, state, close);
+  const closeF = Number(close) / 1e5;
+  updateEmas(closeF);
+  const sawFill = applyFills(batch);
+  let orders: OrderInput[] = [];
+  if (i >= 2 && i < LAST_BAR) orders = decide(state, i, close, closeF);
+  if (sawFill) everTraded = true;
+  return orders;
 }
 
 await runBars({ onBatch });
