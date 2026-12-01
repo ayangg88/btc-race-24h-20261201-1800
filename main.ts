@@ -202,14 +202,12 @@ function onBatch(state: BarsState, batch: Batch): (BuyInput | SellInput)[] {
   const orders: DraftOrder[] = [];
 
   // --- dip sleeve: exits always run, entries stop in the tail ---
-  const dueQty: bigint[] = [];
   let dueTotal = 0n;
   for (const lot of dipLots) {
     if (lot.qty <= 0n) continue;
     if (close >= (lot.ref * (BPS + DIP_TP_BPS)) / BPS) {
       orders.push({ side: 'sell', symbol: SYMBOL, qty: lot.qty, max_slippage_bps: MAX_SLIPPAGE_BPS, client_id: nextId('ds') });
     } else if (close <= (lot.ref * (BPS - DIP_STOP_BPS)) / BPS || i - lot.bar >= DIP_HOLD_BARS) {
-      dueQty.push(lot.qty);
       dueTotal += lot.qty;
     }
   }
