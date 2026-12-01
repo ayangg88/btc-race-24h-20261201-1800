@@ -179,15 +179,18 @@ function validate(state: BarsState, orders: OrderInput[], close: bigint): OrderI
 function decide(state: BarsState, i: number, close: bigint, closeF: number): OrderInput[] {
   const orders: OrderInput[] = [];
   const tail = i >= TAIL_START_BAR;
+  // Integer bps thresholds, shared by the dip and trend exits below.
+  const upBy = (ref: bigint, bps: number): bigint => (ref * BigInt(10000 + bps)) / 10000n;
+  const downBy = (ref: bigint, bps: number): bigint => (ref * BigInt(10000 - bps)) / 10000n;
 
   // --- dip sleeve: exits first, then at most one new lot ---
   const dipBps = ((emas.get(DIP_SPAN)! - closeF) / closeF) * 1e4;
   const gateBps = ((emas.get(GATE_FAST)! - emas.get(GATE_SLOW)!) / emas.get(GATE_SLOW)!) * 1e4;
   const due: Lot[] = [];
   for (const lot of lots) {
-    if (close >= (lot.ref * BigInt(10000 + DIP_TP_BPS)) / 10000n) {
+    if (close >= upBy(lot.ref, DIP_TP_BPS)) {
       orders.push(sellOrder("dip", lot.qty));
-    } else if (close <= (lot.ref * BigInt(10000 - DIP_STOP_BPS)) / 10000n || i - lot.bar >= DIP_HOLD_BARS) {
+    } else if (close <= downBy(lot.ref, DIP_STOP_BPS) || i - lot.bar >= DIP_HOLD_BARS) {
       due.push(lot);
     }
   }
@@ -206,7 +209,7 @@ function decide(state: BarsState, i: number, close: bigint, closeF: number): Ord
   const dn = emas.get(TREND_FAST)! < emas.get(TREND_SLOW)! * (1 - TREND_THRESHOLD_BPS / 1e4);
   if (trendQty > 0n) {
     if (close > trendPeak) trendPeak = close;
-    if (dn || close <= (trendPeak * BigInt(10000 - TRAIL_BPS)) / 10000n || close <= (trendRef * BigInt(10000 - STOP_BPS)) / 10000n || i - trendBar >= TREND_HOLD_BARS) {
+    if (dn || close <= downBy(trendPeak, TRAIL_BPS) || close <= downBy(trendRef, STOP_BPS) || i - trendBar >= TREND_HOLD_BARS) {
       orders.push(sellOrder("trend", trendQty));
     }
   } else if (up && !tail) {

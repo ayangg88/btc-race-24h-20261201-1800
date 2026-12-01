@@ -13,6 +13,22 @@ order.
 On the published dev window it nets **+$34.86** over 24 trades, max drawdown
 1.06%, fees $1.03.
 
+## How it trades
+
+- **Trend core:** EMA(90) over EMA(200) at 0 bps. A cross up buys the full
+  equity; a cross down exits, backed by a 200 bps trailing stop from the
+  peak, a 200 bps hard stop under the entry, and a 1440-bar hold cap.
+- **Dip sleeve:** $25 lots when the close sits 12 bps under EMA(6) (plus 5
+  bps per lot already open), at most 4 lots, each sold at +50 bps, stopped
+  at −80 bps, or held at most 90 bars. The sleeve stays off while the
+  EMA(24)−EMA(96) spread is under −200 bps.
+- **Fallback:** one $50 buy at bar 1319 if nothing ever filled, so the bot
+  never ends a window with zero trades.
+- **Tail guard:** no new buys from bar 1320 on; exits keep running, and the
+  last bar (1439) sends no orders at all.
+- **Bookkeeping:** quantities are tracked from fills only, never adjusted at
+  decide time, so the tracked position can never go negative.
+
 ## Run it
 
 Grade it locally against the dev window, from the kit directory:
